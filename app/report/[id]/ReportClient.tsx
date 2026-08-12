@@ -1,5 +1,6 @@
 'use client';
 
+import { useState, useEffect } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
@@ -147,15 +148,96 @@ export default function ReportClient({
   report,
   createdAt,
   homepageUrl,
+  sessionId,
+  maskedEmail,
+  alreadySaved = false,
+  claimEnabled = false,
+  corzenAppUrl = 'https://app.corzenhub.com',
 }: {
   report: string;
   createdAt: string;
   homepageUrl?: string | null;
+  sessionId?: string;
+  maskedEmail?: string;
+  alreadySaved?: boolean;
+  claimEnabled?: boolean;
+  corzenAppUrl?: string;
 }) {
   const headlineRewrite = extractHeadlineRewrite(report);
   const reportWithoutHeadline = headlineRewrite
     ? stripHeadlineRewriteSection(report)
     : report;
+
+  // Claim link request: idle → sending → sent, or error.
+  const [claimState, setClaimState] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
+  // Server-rendered from claimed_at, then corrected by the poll below.
+  const [saved, setSaved] = useState(alreadySaved);
+
+  async function handleRequestClaimLink() {
+    if (!sessionId) return;
+    setClaimState('sending');
+    try {
+      const res = await fetch('/api/claim/request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId }),
+      });
+      if (!res.ok) throw new Error(String(res.status));
+      const body = await res.json().catch(() => ({}));
+      // The audit was already filed, so nothing was emailed. Saying "check
+      // your inbox" here would promise a message that is never coming.
+      if (body?.alreadyClaimed) {
+        setSaved(true);
+        return;
+      }
+      setClaimState('sent');
+    } catch (err) {
+      console.error('[report] claim link request failed:', err);
+      setClaimState('error');
+    }
+  }
+
+  // Flow A files the audit after the generation stream closes, so this page
+  // can render before it lands and offer a setup link the visitor does not
+  // need. Poll briefly to catch up, then give up rather than polling a page
+  // someone has left open.
+  useEffect(() => {
+    if (saved || !claimEnabled || !sessionId) return;
+    // Once they have acted, the panel belongs to that interaction.
+    if (claimState !== 'idle') return;
+
+    let cancelled = false;
+    let attempts = 0;
+    const MAX_ATTEMPTS = 12;
+    const INTERVAL_MS = 3000;
+
+    async function check() {
+      if (cancelled) return;
+      attempts += 1;
+      try {
+        const res = await fetch(`/api/claim/status?sessionId=${encodeURIComponent(sessionId!)}`);
+        if (res.ok) {
+          const body = await res.json();
+          if (body?.claimed && !cancelled) {
+            setSaved(true);
+            return;
+          }
+        }
+      } catch {
+        // Transient failure. Keep trying; the panel is already showing a
+        // reasonable state and a network blip should not change it.
+      }
+      if (!cancelled && attempts < MAX_ATTEMPTS) {
+        timer = setTimeout(check, INTERVAL_MS);
+      }
+    }
+
+    let timer = setTimeout(check, 2000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [saved, claimEnabled, sessionId, claimState]);
 
   function handleDownload() {
     window.print();
@@ -318,27 +400,109 @@ export default function ReportClient({
         </table>
       </main>
 
-      {/* CTA */}
-      <aside
-        className="no-print border-t border-slate-100 px-6 py-8 mt-8"
-        style={{ background: '#EFF6FF' }}
-      >
+      {/* CTA — save this audit to a CorZen account (Flow A/B/C) */}
+      <aside className="no-print border-t border-slate-100 px-6 py-8 mt-8" style={{ background: '#EFF6FF' }}>
         <div className="max-w-3xl mx-auto flex flex-col sm:flex-row items-start sm:items-center gap-4 justify-between">
-          <div>
-            <p className="font-semibold mb-1" style={{ color: '#111827' }}>
-              Want to track these fixes and re-audit in 30 days?
-            </p>
-            <p className="text-sm" style={{ color: '#4B5563' }}>
-              Create a free CorZen account to save this audit, track progress on each fix, and run a follow-up.
-            </p>
-          </div>
-          <a
-            href="https://app.corzenhub.com/login"
-            className="flex-shrink-0 text-white font-semibold px-5 py-2.5 rounded-lg text-sm transition-colors"
-            style={{ background: '#1B56D6' }}
-          >
-            Create Free Account →
-          </a>
+          {saved ? (
+            <>
+              <div className="flex items-start gap-3.5 flex-1 min-w-[280px]">
+                <div
+                  className="flex-shrink-0 w-8 h-8 rounded-full flex items-center justify-center text-base font-bold"
+                  style={{ background: '#DCFCE7', color: '#15803D' }}
+                  aria-hidden="true"
+                >
+                  ✓
+                </div>
+                <div>
+                  <p className="text-[10px] font-bold uppercase tracking-[0.13em] mb-1" style={{ color: '#15803D' }}>
+                    Already saved
+                  </p>
+                  <p className="font-semibold mb-1" style={{ color: '#111827' }}>
+                    This is in your CorZen account
+                  </p>
+                  <p className="text-sm" style={{ color: '#4B5563' }}>
+                    You already have an account for{' '}
+                    <strong style={{ color: '#111827' }}>{maskedEmail}</strong>, so this homepage audit
+                    was filed in My Files when the report finished. Sign in whenever you want it.
+                  </p>
+                </div>
+              </div>
+              <a
+                href={`${corzenAppUrl.replace(/\/$/, '')}/my-files`}
+                className="flex-shrink-0 text-white font-semibold px-5 py-2.5 rounded-lg text-sm transition-colors"
+                style={{ background: '#1B56D6' }}
+              >
+                Open it in My Files →
+              </a>
+            </>
+          ) : (
+            <>
+              <div className="flex-1 min-w-[280px]">
+                <p
+                  className="text-[10px] font-bold uppercase tracking-[0.13em] mb-1"
+                  style={{ color: claimState === 'error' ? '#B91C1C' : '#1B56D6' }}
+                >
+                  {claimState === 'sent' ? 'Check your inbox' : 'Keep this audit'}
+                </p>
+                <p className="font-semibold mb-1" style={{ color: '#111827' }}>
+                  {claimState === 'sent'
+                    ? 'Your link is on its way'
+                    : claimState === 'error'
+                      ? 'We could not send your link'
+                      : 'Save this audit to a free CorZen account'}
+                </p>
+                <p className="text-sm" style={{ color: '#4B5563' }}>
+                  {claimState === 'sent' ? (
+                    <>
+                      We sent a link to <strong style={{ color: '#111827' }}>{maskedEmail}</strong>. Open it to
+                      create your free account, and this audit will be waiting in My Files. The link works for
+                      7 days.
+                    </>
+                  ) : claimState === 'error' ? (
+                    <>
+                      Something went wrong on our side. Your audit is safe, so you can try again, or download it
+                      and create your account later.
+                    </>
+                  ) : claimEnabled && maskedEmail ? (
+                    <>
+                      Your account is free forever. We will email{' '}
+                      <strong style={{ color: '#111827' }}>{maskedEmail}</strong>, the address you used for this
+                      demo, so you can set it up in a couple of clicks.
+                    </>
+                  ) : (
+                    <>Create a free CorZen account to save, revisit, and re-run your homepage audit over time.</>
+                  )}
+                </p>
+              </div>
+
+              {claimState === 'sent' ? null : claimEnabled && sessionId ? (
+                <button
+                  type="button"
+                  onClick={handleRequestClaimLink}
+                  disabled={claimState === 'sending'}
+                  className="flex-shrink-0 text-white font-semibold px-5 py-2.5 rounded-lg text-sm transition-colors disabled:cursor-default"
+                  style={{
+                    background: claimState === 'sending' ? '#E5E7EB' : '#1B56D6',
+                    color: claimState === 'sending' ? '#4B5563' : '#fff',
+                  }}
+                >
+                  {claimState === 'sending'
+                    ? 'Sending'
+                    : claimState === 'error'
+                      ? 'Try again'
+                      : 'Email me a setup link →'}
+                </button>
+              ) : (
+                <a
+                  href={`${corzenAppUrl.replace(/\/$/, '')}/login`}
+                  className="flex-shrink-0 text-white font-semibold px-5 py-2.5 rounded-lg text-sm transition-colors"
+                  style={{ background: '#1B56D6' }}
+                >
+                  Create Free Account →
+                </a>
+              )}
+            </>
+          )}
         </div>
       </aside>
 

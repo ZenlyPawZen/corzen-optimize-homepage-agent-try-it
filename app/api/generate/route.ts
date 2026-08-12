@@ -1,6 +1,8 @@
 import { NextRequest } from 'next/server';
+import { waitUntil } from '@vercel/functions';
 import Anthropic from '@anthropic-ai/sdk';
 import { getSupabaseAdmin } from '@/lib/supabase-admin';
+import { dispatchClaim } from '@/lib/claim';
 import {
   buildGenerationSystemPrompt,
   buildGenerationUserMessage,
@@ -192,6 +194,14 @@ export async function POST(req: NextRequest) {
               updated_at: new Date().toISOString(),
             })
             .eq('id', sessionId);
+
+          // Flow A: hand the finished audit to CorZen so it lands in the
+          // visitor's My Files if this address already has an account.
+          // Registered before the stream closes so the runtime knows to keep us
+          // alive; the work itself runs after the visitor already has their
+          // report, so nothing here can slow the page down or fail it. Failures
+          // are recorded in claim_marker rather than surfaced (see lib/claim.ts).
+          waitUntil(dispatchClaim(sessionId));
 
           controller.enqueue(encoder.encode('\n\n[REPORT_SAVED]'));
           controller.close();
